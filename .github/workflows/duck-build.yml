@@ -1,0 +1,101 @@
+name: Duck Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Application ID"
+        default: "com.eltavine.duckdetector"
+        required: true
+      app_name:
+        description: "App name"
+        default: "Duck detector"
+        required: true
+      kmi:
+        description: "KMI"
+        default: "android13-5.10"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    outputs:
+      size: ${{ steps.sign.outputs.size }}
+      hash: ${{ steps.sign.outputs.hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Patch identity
+        run: |
+          set -e
+          sed -i -E 's|applicationId = .*|applicationId = "${{ inputs.package_name }}"|' manager/app/build.gradle.kts
+          sed -i -E 's|^managerName=.*|managerName=${{ inputs.app_name }}|' gradle.properties
+          sed -i -E 's|^KSU_PACKAGE_NAME \?= .*|KSU_PACKAGE_NAME ?= ${{ inputs.package_name }}|' kernel/Kbuild
+          grep -n 'applicationId' manager/app/build.gradle.kts
+          grep -n 'managerName' gradle.properties
+          grep -n 'KSU_PACKAGE_NAME' kernel/Kbuild
+
+      - name: Build APK
+        run: |
+          set -e
+          cd manager
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Sign + hash
+        id: sign
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > /tmp/duck.jks
+          APK=$(find manager/app/build/outputs/apk/release -name '*.apk' | head -1)
+          "$BT/zipalign" -p -f 4 "$APK" /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/duck.jks --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+            --ks-pass "pass:${{ secrets.KEYSTORE_PASS }}" --key-pass "pass:${{ secrets.KEY_PASS }}" \
+            --out /tmp/Duck-detector.apk /tmp/aligned.apk
+          "$BT/apksigner" verify --print-certs /tmp/Duck-detector.apk
+          keytool -exportcert -keystore /tmp/duck.jks -alias "${{ secrets.KEY_ALIAS }}" \
+            -storepass "${{ secrets.KEYSTORE_PASS }}" -rfc > /tmp/c.pem
+          openssl x509 -in /tmp/c.pem -outform DER -out /tmp/c.der
+          SIZE=$(printf '0x%x' $(stat -c%s /tmp/c.der))
+          HASH=$(sha256sum /tmp/c.der | cut -d' ' -f1)
+          echo "size=$SIZE" >> $GITHUB_OUTPUT
+          echo "hash=$HASH" >> $GITHUB_OUTPUT
+          sed -i -E "s|^KSU_EXPECTED_SIZE \?= .*|KSU_EXPECTED_SIZE ?= $SIZE|" kernel/Kbuild
+          sed -i -E "s|^KSU_EXPECTED_HASH \?= .*|KSU_EXPECTED_HASH ?= $HASH|" kernel/Kbuild
+          grep -n 'KSU_EXPECTED' kernel/Kbuild
+          cp /tmp/Duck-detector.apk "$RUNNER_TEMP/duck.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duck-manager-apk
+          path: ${{ runner.temp }}/duck.apk
+
+      - name: Commit kernel identity
+        run: |
+          git config user.name "duck-bot"
+          git config user.email "bot@duck.local"
+          git add kernel/Kbuild
+          git commit -m "kernel: ${{ inputs.package_name }} signature ${{ steps.sign.outputs.size }}" || true
+          git push
+
+  lkm:
+    needs: manager
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-lkm.yml
+    with:
+      kmi: ${{ inputs.kmi }}
+      expected_size: ${{ needs.manager.outputs.size }}
+      expected_hash: ${{ needs.manager.outputs.hash }}
+    secrets: inherit
